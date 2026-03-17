@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Dusk Fall - Free HTML5 Game</title>
+  <meta name="description" content="Play Dusk Fall - Capture falling sunset strips and build a perfect gradient as the sky darkens toward night.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#1a0a2e">
+  <meta property="og:title" content="Dusk Fall - Free HTML5 Game">
+  <meta property="og:description" content="Capture falling sunset strips and build a perfect gradient as the sky darkens toward night.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/dusk-scramble/">
+  <meta property="og:image" content="https://balinti.github.io/dusk-scramble/preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Dusk Fall - Free HTML5 Game">
+  <meta name="twitter:description" content="Capture falling sunset strips and build a perfect gradient as the sky darkens toward night.">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a0015;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Segoe UI', sans-serif;
+      touch-action: none;
+    }
+    #wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<script>
+// ─── DUSK FALL ────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('wrap');
+
+// ─── HiDPI setup ─────────────────────────────────────────────────────────────
+let W, H, dpr;
+function resize() {
+  dpr = window.devicePixelRatio || 1;
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.scale(dpr, dpr);
+  if (state === 'playing') buildLayout();
+}
+window.addEventListener('resize', resize);
+
+// ─── CONSTANTS ────────────────────────────────────────────────────────────────
+const STACK_W = 0.18;   // fraction of W for player stack
+const REF_W   = 0.18;   // fraction of W for reference column
+const LANE_AREA = 1 - STACK_W - REF_W;
+
+const TOTAL_STRIPS = 20; // strips needed to complete sunset
+// Precomputed sunset HSL hue sequence: gold→orange→red→crimson→purple
+// index 0 = bottom of stack (darkest/purple), index 19 = top (gold)
+function buildHueSeq(n) {
+  // bottom to top: deep purple → violet → crimson → red → orange → golden
+  const seq = [];
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1); // 0=bottom, 1=top
+    // hue interpolation: 270 (purple) → 0/360 (red) → 40 (gold)
+    let h;
+    if (t < 0.4) {
+      h = 270 + t / 0.4 * 90; // 270→360
+    } else {
+      h = (t - 0.4) / 0.6 * 40; // 0→40
+    }
+    h = h % 360;
+    const s = 70 + t * 20;
+    const l = 25 + t * 35;
+    seq.push({ h, s, l });
+  }
+  return seq;
+}
+
+// ─── STATE ───────────────────────────────────────────────────────────────────
+let state = 'start';
+let score = 0;
+let best = parseInt(localStorage.getItem('duskfall_best') || '0');
+let combo = 1;
+let lives = 3;
+let strips = [];
+let particles = [];
+let pulseRings = [];
+let stackSlots = []; // filled strip colors (bottom to top)
+let hueSeq = [];
+let nextSlot = 0;   // which slot to fill next (0=bottom)
+let shakeFrames = 0;
+let shakeAmt = 0;
+let nightProgress = 0; // 0=dusk, 1=night
+let goldenHour = false;
+let goldenTimer = 0;
+let goldenCooldown = 0;
+let consecutiveCorrect = 0;
+let phaseSpeed = 60;
+let laneCount = 3;
+let spawnTimer = 0;
+let spawnInterval = 90; // frames
+let frameCount = 0;
+let crackHealing = 0; // counter for crack heal
+let flyingStrip = null; // strip flying to stack
+
+// Layout values (set in buildLayout)
+let stackX, stackW, refX, refW, laneStartX, laneW, laneWTotal;
+let captureY; // y position of capture zone
+let stripH;
+
+function buildLayout() {
+  stackX = 0;
+  stackW = W * STACK_W;
+  refX = W * (1 - REF_W);
+  refW = W * REF_W;
+  laneStartX = stackW;
+  laneWTotal = W - stackW - refW;
+  laneW = laneWTotal / laneCount;
+  captureY = H * 0.70;
+  stripH = Math.max(14, Math.floor(H / (TOTAL_STRIPS + 6)));
+}
+
+// ─── STRIPS ──────────────────────────────────────────────────────────────────
+function stripColor(h, s, l) {
+  return `hsl(${h},${s}%,${l}%)`;
+}
+
+function spawnStrip(laneIdx) {
+  // Choose a hue: for the correct next slot + some decoys
+  const target = hueSeq[nextSlot];
+  // Decoy chance increases with phase
+  const decoy = Math.random() < (nextSlot > 12 ? 0.5 : nextSlot > 6 ? 0.35 : 0.2);
+  let h, s, l, correct;
+  if (decoy) {
+    // Wrong hue — shifted significantly
+    const spread = nextSlot > 30 ? 30 : 60;
+    h = (target.h + spread + Math.random() * spread) % 360;
+    s = target.s + (Math.random() - 0.5) * 20;
+    l = target.l + (Math.random() - 0.5) * 15;
+    correct = false;
+  } else {
+    // Close to target (add slight variation so it's not pixel-perfect same)
+    h = target.h + (Math.random() - 0.5) * 8;
+    s = target.s + (Math.random() - 0.5) * 5;
+    l = target.l + (Math.random() - 0.5) * 5;
+    correct = true;
+  }
+  s = Math.max(40, Math.min(100, s));
+  l = Math.max(15, Math.min(75, l));
+
+  // Golden hour: override with perfect color
+  if (goldenHour) {
+    h = target.h; s = target.s; l = target.l;
+    correct = true;
+  }
+
+  return {
+    lane: laneIdx,
+    x: laneStartX + laneIdx * laneW,
+    y: -stripH,
+    w: laneW,
+    h: stripH,
+    hue: h, sat: s, lit: l,
+    correct,
+    captured: false,
+    flash: 0, // >0 = flash red frames
+    nearMiss: false,
+    passedCapture: false,
+  };
+}
+
+function getPhase() {
+  if (nextSlot < 12) return 1;
+  if (nextSlot < 30) return 2;
+  if (nextSlot < 55) return 3;
+  return 4;
+}
+
+function updateDifficulty() {
+  const phase = getPhase();
+  switch (phase) {
+    case 1: phaseSpeed = 60; laneCount = 3; spawnInterval = 85; break;
+    case 2: phaseSpeed = 90; laneCount = 3; spawnInterval = 70; break;
+    case 3: phaseSpeed = 115; laneCount = 4; spawnInterval = 55; break;
+    case 4: phaseSpeed = 140; laneCount = 5; spawnInterval = 40; break;
+  }
+  // Rebuild laneW
+  laneW = laneWTotal / laneCount;
+  // Fix x positions of existing strips
+  strips.forEach(s => {
+    s.w = laneW;
+    s.x = laneStartX + s.lane * laneW;
+  });
+}
+
+// ─── PARTICLES ───────────────────────────────────────────────────────────────
+function spawnParticles(x, y, h, s, l, count = 12) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 1 + Math.random() * 3;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 1,
+      life: 1,
+      decay: 0.02 + Math.random() * 0.03,
+      size: 2 + Math.random() * 4,
+      h, s, l,
+    });
+  }
+}
+
+function spawnPulseRing(x, y, h) {
+  pulseRings.push({ x, y, r: 0, maxR: 50, life: 1, h });
+}
+
+// ─── FLYING STRIP ANIMATION ──────────────────────────────────────────────────
+function startFlyStrip(strip) {
+  const targetX = stackX;
+  const targetY = H - (nextSlot + 1) * stripH;
+  flyingStrip = {
+    x: strip.x, y: strip.y,
+    tx: targetX, ty: targetY,
+    w: strip.w, h: strip.h,
+    hue: strip.hue, sat: strip.sat, lit: strip.lit,
+    progress: 0,
+    trail: [],
+  };
+}
+
+// ─── CRACK VISUALS ───────────────────────────────────────────────────────────
+let cracks = []; // array of crack line data
+function addCrack() {
+  const x1 = stackX + Math.random() * stackW;
+  const y1 = H * 0.1 + Math.random() * H * 0.6;
+  cracks.push({ x1, y1, x2: x1 + (Math.random()-0.5)*40, y2: y1 + 30 + Math.random()*40, life: 1 });
+}
+
+// ─── DRAW HELPERS ────────────────────────────────────────────────────────────
+function hsl(h, s, l, a = 1) {
+  return `hsla(${h|0},${s|0}%,${l|0}%,${a})`;
+}
+
+function drawBackground() {
+  // Darkens from dusk colors toward pure night
+  const nightT = Math.min(1, nightProgress);
+  const topH = 220 + nightT * 20;   // indigo→midnight
+  const topS = 60 - nightT * 40;
+  const topL = 8 + (1 - nightT) * 10;
+  const botH = 280 + nightT * 20;
+  const botS = 50 - nightT * 30;
+  const botL = 4 + (1 - nightT) * 6;
+
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, hsl(topH, topS, topL));
+  grad.addColorStop(0.5, hsl(260, 35 - nightT*25, 6));
+  grad.addColorStop(1, hsl(botH, botS, botL));
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Stars appear as night deepens
+  if (nightT > 0.3) {
+    const starAlpha = (nightT - 0.3) / 0.7;
+    ctx.fillStyle = `rgba(255,255,255,${starAlpha * 0.6})`;
+    // Use deterministic stars
+    const rng = mulberry32(42);
+    for (let i = 0; i < 60; i++) {
+      const sx = rng() * W;
+      const sy = rng() * H * 0.6;
+      const sr = rng() * 1.5 + 0.3;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function mulberry32(seed) {
+  return function() {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function drawLaneDividers() {
+  ctx.strokeStyle = 'rgba(255,200,100,0.08)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < laneCount; i++) {
+    const lx = laneStartX + i * laneW;
+    ctx.beginPath();
+    ctx.moveTo(lx, 0);
+    ctx.lineTo(lx, H);
+    ctx.stroke();
+  }
+}
+
+function drawCaptureZone() {
+  // Glowing horizontal lines per lane
+  for (let i = 0; i < laneCount; i++) {
+    const lx = laneStartX + i * laneW;
+    const grd = ctx.createLinearGradient(lx, 0, lx + laneW, 0);
+    grd.addColorStop(0, 'rgba(255,180,60,0)');
+    grd.addColorStop(0.5, 'rgba(255,180,60,0.7)');
+    grd.addColorStop(1, 'rgba(255,180,60,0)');
+    ctx.strokeStyle = grd;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(lx, captureY);
+    ctx.lineTo(lx + laneW, captureY);
+    ctx.stroke();
+  }
+}
+
+function drawLaneLabels() {
+  const labels = ['L', 'C', 'R', '4', '5'];
+  ctx.font = `bold ${Math.max(10, laneW * 0.2)}px Segoe UI`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i < laneCount; i++) {
+    const lx = laneStartX + i * laneW + laneW / 2;
+    ctx.fillStyle = 'rgba(255,200,100,0.25)';
+    ctx.fillText(labels[i], lx, captureY + 20);
+  }
+}
+
+function drawStrip(s) {
+  const alpha = s.flash > 0 ? 1 : 0.92;
+  // Gradient shimmer
+  const grad = ctx.createLinearGradient(s.x, 0, s.x + s.w, 0);
+  const col = s.flash > 0
+    ? `hsla(0,80%,55%,${alpha})`
+    : `hsla(${s.hue},${s.sat}%,${s.lit}%,${alpha})`;
+  const colLight = s.flash > 0
+    ? `hsla(0,80%,70%,${alpha})`
+    : `hsla(${s.hue},${s.sat}%,${Math.min(85, s.lit + 18)}%,${alpha})`;
+  grad.addColorStop(0, col);
+  grad.addColorStop(0.5, colLight);
+  grad.addColorStop(1, col);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  roundRect(ctx, s.x + 1, s.y, s.w - 2, s.h - 1, 3);
+  ctx.fill();
+
+  // Glow near capture zone
+  const dist = Math.abs(s.y - captureY);
+  if (dist < 60) {
+    const gAlpha = (1 - dist / 60) * 0.4;
+    ctx.shadowColor = s.flash > 0 ? 'red' : hsl(s.hue, s.sat, s.lit + 20);
+    ctx.shadowBlur = 12;
+    ctx.fillStyle = `rgba(0,0,0,0)`;
+    ctx.beginPath();
+    roundRect(ctx, s.x + 1, s.y, s.w - 2, s.h - 1, 3);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+  }
+}
+
+function roundRect(c, x, y, w, h, r) {
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+
+function drawStack() {
+  // Draw background panel for stack
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(stackX, 0, stackW, H);
+
+  // Draw label
+  ctx.font = `bold 10px Segoe UI`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,200,100,0.5)';
+  ctx.fillText('YOUR', stackX + stackW / 2, 14);
+  ctx.fillText('SUNSET', stackX + stackW / 2, 26);
+
+  // Draw filled slots (bottom to top)
+  for (let i = 0; i < stackSlots.length; i++) {
+    const sl = stackSlots[i];
+    const sy = H - (i + 1) * stripH;
+    const grad = ctx.createLinearGradient(stackX, 0, stackX + stackW, 0);
+    grad.addColorStop(0, hsl(sl.h, sl.s, sl.l));
+    grad.addColorStop(0.5, hsl(sl.h, sl.s, sl.l + 12));
+    grad.addColorStop(1, hsl(sl.h, sl.s, sl.l));
+    ctx.fillStyle = grad;
+    ctx.fillRect(stackX, sy, stackW, stripH - 1);
+  }
+
+  // Draw empty slots (outlines)
+  for (let i = stackSlots.length; i < TOTAL_STRIPS; i++) {
+    const sy = H - (i + 1) * stripH;
+    ctx.strokeStyle = 'rgba(255,200,100,0.1)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(stackX + 1, sy, stackW - 2, stripH - 2);
+  }
+
+  // Next slot highlight
+  if (nextSlot < TOTAL_STRIPS) {
+    const pulse = 0.4 + 0.4 * Math.sin(frameCount * 0.08);
+    const sy = H - (nextSlot + 1) * stripH;
+    ctx.strokeStyle = `rgba(255,200,100,${pulse})`;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(stackX + 1, sy, stackW - 2, stripH - 2);
+  }
+
+  // Cracks overlay
+  cracks.forEach(cr => {
+    if (cr.life <= 0) return;
+    ctx.strokeStyle = `rgba(255,80,80,${cr.life * 0.7})`;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(cr.x1, cr.y1);
+    ctx.lineTo(cr.x2, cr.y2);
+    // add zigzag
+    const mx = (cr.x1 + cr.x2) / 2 + 8;
+    const my = (cr.y1 + cr.y2) / 2;
+    ctx.lineTo(mx, my);
+    ctx.stroke();
+  });
+}
+
+function drawReference() {
+  // Panel
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(refX, 0, refW, H);
+
+  // Label
+  ctx.font = `bold 10px Segoe UI`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,200,100,0.5)';
+  ctx.fillText('TARGET', refX + refW / 2, 14);
+  ctx.fillText('SUNSET', refX + refW / 2, 26);
+
+  // Draw all reference slots
+  for (let i = 0; i < TOTAL_STRIPS; i++) {
+    const hs = hueSeq[i];
+    const sy = H - (i + 1) * stripH;
+    const grad = ctx.createLinearGradient(refX, 0, refX + refW, 0);
+    grad.addColorStop(0, hsl(hs.h, hs.s, hs.l));
+    grad.addColorStop(0.5, hsl(hs.h, hs.s, hs.l + 12));
+    grad.addColorStop(1, hsl(hs.h, hs.s, hs.l));
+    ctx.fillStyle = grad;
+    ctx.fillRect(refX, sy, refW, stripH - 1);
+
+    // Dim filled slots
+    if (i < nextSlot) {
+      ctx.fillStyle = 'rgba(0,0,0,0.5)';
+      ctx.fillRect(refX, sy, refW, stripH - 1);
+    }
+  }
+
+  // Highlight current target
+  if (nextSlot < TOTAL_STRIPS) {
+    const pulse = 0.5 + 0.5 * Math.sin(frameCount * 0.1);
+    const sy = H - (nextSlot + 1) * stripH;
+    ctx.strokeStyle = `rgba(255,255,255,${pulse})`;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(refX + 1, sy, refW - 2, stripH - 2);
+  }
+}
+
+function drawHUD() {
+  // Score
+  ctx.font = `bold 20px Segoe UI`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,220,120,0.95)';
+  ctx.fillText(score, W / 2, 30);
+
+  // Combo
+  if (combo > 1) {
+    ctx.font = `bold 13px Segoe UI`;
+    ctx.fillStyle = goldenHour ? 'gold' : 'rgba(255,180,80,0.85)';
+    ctx.fillText(`×${combo}${goldenHour ? ' ✦ GOLDEN HOUR' : ''}`, W / 2, 48);
+  } else if (goldenHour) {
+    ctx.font = `bold 13px Segoe UI`;
+    ctx.fillStyle = 'gold';
+    ctx.fillText('✦ GOLDEN HOUR', W / 2, 48);
+  }
+
+  // Lives (crack icons)
+  const lifeSize = 8;
+  const totalLives = 3;
+  const lx = W / 2 - (totalLives * (lifeSize + 5)) / 2;
+  for (let i = 0; i < totalLives; i++) {
+    const x = lx + i * (lifeSize + 5);
+    ctx.beginPath();
+    ctx.arc(x + lifeSize / 2, 62, lifeSize / 2, 0, Math.PI * 2);
+    ctx.fillStyle = i < lives ? 'rgba(255,120,60,0.9)' : 'rgba(80,60,60,0.5)';
+    ctx.fill();
+  }
+
+  // Progress label
+  ctx.font = `11px Segoe UI`;
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(255,200,100,0.4)';
+  ctx.fillText(`${nextSlot}/${TOTAL_STRIPS}`, stackX + 4, 14);
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.globalAlpha = p.life;
+    ctx.fillStyle = hsl(p.h, p.s, p.l);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * p.life, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawPulseRings() {
+  pulseRings.forEach(pr => {
+    ctx.globalAlpha = pr.life * 0.6;
+    ctx.strokeStyle = hsl(pr.h, 80, 65);
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(pr.x, pr.y, pr.r, 0, Math.PI * 2);
+    ctx.stroke();
+  });
+  ctx.globalAlpha = 1;
+}
+
+function drawFlyingStrip() {
+  if (!flyingStrip) return;
+  const { x, y, w, h, hue, sat, lit } = flyingStrip;
+  ctx.globalAlpha = 1 - flyingStrip.progress * 0.3;
+  const grad = ctx.createLinearGradient(x, 0, x + w, 0);
+  grad.addColorStop(0, hsl(hue, sat, lit));
+  grad.addColorStop(0.5, hsl(hue, sat, lit + 18));
+  grad.addColorStop(1, hsl(hue, sat, lit));
+  ctx.fillStyle = grad;
+  ctx.shadowColor = hsl(hue, sat, lit + 20);
+  ctx.shadowBlur = 10;
+  ctx.beginPath();
+  roundRect(ctx, x, y, w, h, 3);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+}
+
+function drawGoldenHourVignette() {
+  if (!goldenHour) return;
+  const alpha = 0.15 + 0.1 * Math.sin(frameCount * 0.15);
+  const grad = ctx.createRadialGradient(W/2, H/2, H*0.2, W/2, H/2, H*0.8);
+  grad.addColorStop(0, `rgba(255,200,0,0)`);
+  grad.addColorStop(1, `rgba(255,150,0,${alpha})`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+// ─── START SCREEN ─────────────────────────────────────────────────────────────
+function drawStartScreen() {
+  drawBackground();
+
+  // Title glow
+  ctx.shadowColor = 'rgba(255,160,40,0.8)';
+  ctx.shadowBlur = 30;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = `bold ${Math.floor(W * 0.13)}px Segoe UI`;
+  ctx.fillStyle = 'rgba(255,200,80,0.95)';
+  ctx.fillText('DUSK', W / 2, H * 0.32);
+
+  ctx.font = `bold ${Math.floor(W * 0.13)}px Segoe UI`;
+  ctx.fillStyle = 'rgba(255,120,40,0.95)';
+  ctx.fillText('FALL', W / 2, H * 0.32 + W * 0.14);
+
+  ctx.shadowBlur = 0;
+
+  // Sunset demo
+  const demoH = H * 0.2;
+  const demoY = H * 0.5;
+  const n = 8;
+  for (let i = 0; i < n; i++) {
+    const t = i / (n - 1);
+    let h = t < 0.4 ? 270 + t / 0.4 * 90 : (t - 0.4) / 0.6 * 40;
+    h = h % 360;
+    const s = 70 + t * 20;
+    const l = 25 + t * 35;
+    const grad = ctx.createLinearGradient(W * 0.2, 0, W * 0.8, 0);
+    grad.addColorStop(0, hsl(h, s, l));
+    grad.addColorStop(0.5, hsl(h, s, l + 12));
+    grad.addColorStop(1, hsl(h, s, l));
+    ctx.fillStyle = grad;
+    ctx.fillRect(W * 0.2, demoY + i * (demoH / n), W * 0.6, demoH / n - 1);
+  }
+
+  // Prompt
+  const pulse = 0.6 + 0.4 * Math.sin(frameCount * 0.07);
+  ctx.font = `${Math.floor(W * 0.045)}px Segoe UI`;
+  ctx.fillStyle = `rgba(255,220,120,${pulse})`;
+  ctx.fillText('Tap to Start', W / 2, H * 0.78);
+
+  // Best score
+  if (best > 0) {
+    ctx.font = `${Math.floor(W * 0.036)}px Segoe UI`;
+    ctx.fillStyle = 'rgba(255,180,80,0.6)';
+    ctx.fillText(`Best: ${best}`, W / 2, H * 0.85);
+  }
+
+  // How to play
+  ctx.font = `${Math.floor(W * 0.033)}px Segoe UI`;
+  ctx.fillStyle = 'rgba(200,160,100,0.55)';
+  ctx.fillText('Tap lanes to capture sunset strips', W / 2, H * 0.91);
+  ctx.fillText('Build the gradient • 3 lives', W / 2, H * 0.95);
+}
+
+// ─── GAME OVER SCREEN ────────────────────────────────────────────────────────
+function drawGameOverScreen() {
+  // dim
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.shadowColor = 'rgba(255,80,40,0.8)';
+  ctx.shadowBlur = 20;
+
+  const complete = nextSlot >= TOTAL_STRIPS;
+  ctx.font = `bold ${Math.floor(W * 0.09)}px Segoe UI`;
+  ctx.fillStyle = complete ? 'rgba(255,220,80,0.95)' : 'rgba(255,100,60,0.95)';
+  ctx.fillText(complete ? 'COMPLETE!' : 'NIGHT FELL', W / 2, H * 0.3);
+  ctx.shadowBlur = 0;
+
+  ctx.font = `${Math.floor(W * 0.055)}px Segoe UI`;
+  ctx.fillStyle = 'rgba(255,200,100,0.9)';
+  ctx.fillText(`Score: ${score}`, W / 2, H * 0.42);
+
+  ctx.font = `${Math.floor(W * 0.042)}px Segoe UI`;
+  ctx.fillStyle = 'rgba(255,160,80,0.7)';
+  ctx.fillText(`Best: ${best}`, W / 2, H * 0.5);
+
+  ctx.font = `${Math.floor(W * 0.038)}px Segoe UI`;
+  ctx.fillStyle = 'rgba(200,160,100,0.6)';
+  ctx.fillText(`Strips placed: ${nextSlot}/${TOTAL_STRIPS}`, W / 2, H * 0.57);
+
+  const pulse = 0.6 + 0.4 * Math.sin(frameCount * 0.08);
+  ctx.font = `${Math.floor(W * 0.048)}px Segoe UI`;
+  ctx.fillStyle = `rgba(255,220,120,${pulse})`;
+  ctx.fillText('Tap to Retry', W / 2, H * 0.72);
+
+  // Share prompt
+  ctx.font = `${Math.floor(W * 0.033)}px Segoe UI`;
+  ctx.fillStyle = 'rgba(180,140,80,0.5)';
+  ctx.fillText('dusk-fall.vercel.app', W / 2, H * 0.88);
+}
+
+// ─── GAME INIT ────────────────────────────────────────────────────────────────
+function initGame() {
+  score = 0;
+  combo = 1;
+  lives = 3;
+  strips = [];
+  particles = [];
+  pulseRings = [];
+  stackSlots = [];
+  nextSlot = 0;
+  shakeFrames = 0;
+  shakeAmt = 0;
+  nightProgress = 0;
+  goldenHour = false;
+  goldenTimer = 0;
+  goldenCooldown = 0;
+  consecutiveCorrect = 0;
+  phaseSpeed = 60;
+  laneCount = 3;
+  spawnTimer = 0;
+  spawnInterval = 85;
+  frameCount = 0;
+  cracks = [];
+  flyingStrip = null;
+  crackHealing = 0;
+  hueSeq = buildHueSeq(TOTAL_STRIPS);
+  buildLayout();
+  state = 'playing';
+}
+
+// ─── INPUT ────────────────────────────────────────────────────────────────────
+canvas.addEventListener('pointerdown', e => {
+  const r = canvas.getBoundingClientRect();
+  const px = (e.clientX - r.left) / (r.width / W);
+  const py = (e.clientY - r.top) / (r.height / H);
+
+  if (state === 'start') { initGame(); return; }
+  if (state === 'gameover') { initGame(); return; }
+  if (state === 'playing') {
+    // Determine which lane tapped (only in lane area)
+    if (px < laneStartX || px > laneStartX + laneWTotal) return;
+    const laneIdx = Math.floor((px - laneStartX) / laneW);
+    captureLane(laneIdx);
+  }
+});
+
+window.addEventListener('keydown', e => {
+  if (e.key === ' ' || e.key === 'Enter') {
+    if (state === 'start') { initGame(); return; }
+    if (state === 'gameover') { initGame(); return; }
+  }
+  if (state === 'playing') {
+    if (e.key === '1' || e.key === 'z' || e.key === 'ArrowLeft') captureLane(0);
+    if (e.key === '2' || e.key === 'x' || e.key === ' ') captureLane(1);
+    if (e.key === '3' || e.key === 'c' || e.key === 'ArrowRight') captureLane(2);
+    if (e.key === '4') captureLane(3);
+    if (e.key === '5') captureLane(4);
+  }
+});
+
+function captureLane(laneIdx) {
+  if (nextSlot >= TOTAL_STRIPS) return;
+  // Find the lowest (closest to bottom without passing) strip in this lane near capture zone
+  let best_strip = null;
+  let bestDist = Infinity;
+  for (const s of strips) {
+    if (s.lane !== laneIdx || s.captured || s.passedCapture) continue;
+    const dist = Math.abs(s.y + s.h / 2 - captureY);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best_strip = s;
+    }
+  }
+  if (!best_strip) return;
+  best_strip.captured = true;
+
+  if (best_strip.correct) {
+    // Correct!
+    consecutiveCorrect++;
+    combo = Math.min(6, 1 + Math.floor(consecutiveCorrect / 3));
+    const pts = combo * (goldenHour ? 3 : 1);
+    score += pts;
+    if (score > best) { best = score; localStorage.setItem('duskfall_best', best); }
+
+    startFlyStrip(best_strip);
+    spawnParticles(best_strip.x + best_strip.w/2, captureY, best_strip.hue, best_strip.sat, best_strip.lit, 16);
+
+    // Check golden hour trigger
+    crackHealing++;
+    if (crackHealing >= 10 && lives < 3) {
+      lives = Math.min(3, lives + 1);
+      crackHealing = 0;
+    }
+
+    if (consecutiveCorrect > 0 && consecutiveCorrect % 15 === 0 && !goldenHour && goldenCooldown <= 0) {
+      goldenHour = true;
+      goldenTimer = 180; // ~3 seconds at 60fps
+    }
+  } else {
+    // Wrong!
+    consecutiveCorrect = 0;
+    combo = 1;
+    best_strip.flash = 12;
+    lives--;
+    addCrack();
+    shakeFrames = 15;
+    shakeAmt = 5;
+    spawnParticles(best_strip.x + best_strip.w/2, captureY, 0, 80, 50, 10);
+    if (lives <= 0) {
+      if (score > best) { best = score; localStorage.setItem('duskfall_best', best); }
+      state = 'gameover';
+    }
+  }
+}
+
+// ─── UPDATE ───────────────────────────────────────────────────────────────────
+function update(dt) {
+  frameCount++;
+  updateDifficulty();
+
+  // Night progress
+  nightProgress = Math.min(1, nextSlot / TOTAL_STRIPS * 0.8 + frameCount / 3600 * 0.2);
+
+  // Golden hour timer
+  if (goldenHour) {
+    goldenTimer -= 1;
+    if (goldenTimer <= 0) {
+      goldenHour = false;
+      goldenCooldown = 300;
+    }
+  } else if (goldenCooldown > 0) {
+    goldenCooldown--;
+  }
+
+  // Spawn strips
+  spawnTimer++;
+  if (spawnTimer >= spawnInterval) {
+    spawnTimer = 0;
+    // Choose random lane(s)
+    const spawned = new Set();
+    const count = getPhase() >= 3 && Math.random() < 0.4 ? 2 : 1;
+    for (let i = 0; i < count; i++) {
+      let lane;
+      do { lane = Math.floor(Math.random() * laneCount); } while (spawned.has(lane));
+      spawned.add(lane);
+      strips.push(spawnStrip(lane));
+    }
+  }
+
+  // Move strips
+  const speed = phaseSpeed * dt * (goldenHour ? 0.5 : 1);
+  for (const s of strips) {
+    if (s.captured) continue;
+    s.y += speed;
+
+    // Near-miss check
+    const cy = captureY;
+    if (!s.passedCapture && s.y > cy + s.h) {
+      s.passedCapture = true;
+      // spawn pulse ring
+      spawnPulseRing(s.x + s.w/2, cy, s.hue);
+    }
+
+    // Flash decay
+    if (s.flash > 0) s.flash--;
+  }
+
+  // Remove off-screen strips
+  strips = strips.filter(s => !s.captured || s.flash > 0);
+  strips = strips.filter(s => s.y < H + 60);
+
+  // Flying strip animation
+  if (flyingStrip) {
+    flyingStrip.progress += 0.12;
+    if (flyingStrip.progress >= 1) {
+      // commit to stack
+      stackSlots.push({ h: flyingStrip.hue, s: flyingStrip.sat, l: flyingStrip.lit });
+      nextSlot++;
+      flyingStrip = null;
+      if (nextSlot >= TOTAL_STRIPS) {
+        if (score > best) { best = score; localStorage.setItem('duskfall_best', best); }
+        state = 'gameover';
+      }
+    } else {
+      // Ease position
+      const t = flyingStrip.progress;
+      const ease = t < 0.5 ? 2*t*t : -1+(4-2*t)*t; // ease in-out quad
+      flyingStrip.x = lerp(flyingStrip.x, flyingStrip.tx, 0.18);
+      flyingStrip.y = lerp(flyingStrip.y, flyingStrip.ty, 0.18);
+      flyingStrip.w = lerp(flyingStrip.w, stackW, 0.12);
+    }
+  }
+
+  // Update particles
+  particles.forEach(p => {
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.08;
+    p.life -= p.decay;
+  });
+  particles = particles.filter(p => p.life > 0);
+
+  // Update pulse rings
+  pulseRings.forEach(pr => {
+    pr.r += 3;
+    pr.life -= 0.04;
+  });
+  pulseRings = pulseRings.filter(pr => pr.life > 0);
+
+  // Update cracks (fade slowly)
+  cracks.forEach(cr => { cr.life -= 0.003; });
+  cracks = cracks.filter(cr => cr.life > 0);
+
+  // Shake
+  if (shakeFrames > 0) shakeFrames--;
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+// ─── RENDER ───────────────────────────────────────────────────────────────────
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  if (state === 'start') {
+    drawStartScreen();
+    return;
+  }
+
+  // Shake offset
+  let sx = 0, sy = 0;
+  if (shakeFrames > 0) {
+    sx = (Math.random() - 0.5) * shakeAmt * (shakeFrames / 15);
+    sy = (Math.random() - 0.5) * shakeAmt * (shakeFrames / 15);
+    ctx.save();
+    ctx.translate(sx, sy);
+  }
+
+  drawBackground();
+  drawGoldenHourVignette();
+  drawLaneDividers();
+  drawCaptureZone();
+  drawLaneLabels();
+  drawStack();
+  drawReference();
+
+  // Draw strips
+  strips.forEach(s => {
+    if (!s.captured) drawStrip(s);
+  });
+
+  drawFlyingStrip();
+  drawParticles();
+  drawPulseRings();
+  drawHUD();
+
+  if (shakeFrames > 0) ctx.restore();
+
+  if (state === 'gameover') {
+    drawGameOverScreen();
+  }
+}
+
+// ─── LOOP ─────────────────────────────────────────────────────────────────────
+let lastTime = 0;
+function loop(ts) {
+  const dt = Math.min((ts - lastTime) / 16.67, 3); // normalize to 60fps
+  lastTime = ts;
+  if (state === 'playing') update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+// ─── BOOT ─────────────────────────────────────────────────────────────────────
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
